@@ -1,4 +1,5 @@
 use super::*;
+use honk_ebpf_common::conn::{FragmentKey, FragmentVerdict};
 use std::os::fd::{FromRawFd, OwnedFd};
 use std::sync::{Arc, mpsc};
 
@@ -403,6 +404,68 @@ fn fragmented_dns_parser_state_does_not_capture_following_unfragmented_packets()
                 );
             }
         }
+    });
+}
+
+#[test]
+#[ignore = "requires root, Linux 6.12+, and HONK_ROUTING_TEST_OBJECT"]
+fn udp_header_beyond_the_ip_length_never_reaches_the_queue() {
+    isolated(|| {
+        pin_to_current_cpu();
+        let (mut backend, _, _listeners) = publish(&dns_ordering_rules());
+        backend
+            .set_datapath_flags(DATAPATH_FLAG_NFQ_ENABLED | DATAPATH_FLAG_NFQ_READY)
+            .unwrap();
+        // The IP length that ends with the UDP header. IPv6 counts its fragment header.
+        for (source, destination, field, whole) in [
+            ("10.81.0.2:43000", "10.81.0.1:53", 16, 28u16),
+            ("[fd81::2]:43000", "[fd81::1]:53", 18, 16),
+        ] {
+            // 256 bytes are enough for the direct-access parser; 64 use the other one.
+            for split in [256, 64] {
+                let [mut frame, _] = fragment_frames(
+                    source.parse().unwrap(),
+                    destination.parse().unwrap(),
+                    &padded_query(),
+                    DSCP_ORDINARY,
+                    200,
+                    split,
+                );
+                frame[6] = 2;
+                for (length, queued) in [(whole, true), (whole - 1, false), (0, false)] {
+                    frame[field..field + 2].copy_from_slice(&length.to_be_bytes());
+                    let result = run(&backend, "lan_ingress_l2", &frame, SkbInput::default());
+                    assert_eq!(result.verdict, TC_ACT_OK, "{source} {split} {length}");
+                    assert_eq!(
+                        UdpDnsRoute::from_nfqueue_mark(result.mark).is_some(),
+                        queued,
+                        "{source} {split} {length}"
+                    );
+                    if !queued {
+                        assert_eq!(result.mark, CLASSIFIED_MARK);
+                    }
+                }
+            }
+        }
+        let (src, dst) = ("10.81.0.2".parse().unwrap(), "10.81.0.1".parse().unwrap());
+        let mut udp = packet(src, dst, IPPROTO_UDP, 43001, 443, 0, 0);
+        udp[16..18].copy_from_slice(&27u16.to_be_bytes());
+        let cut = run(&backend, "lan_ingress_l2", &udp, SkbInput::default());
+        assert_eq!((cut.verdict, cut.mark), (TC_ACT_OK, CLASSIFIED_MARK));
+        assert_ne!(cut.mark & NFQUEUE_SIGNATURE_MARK, NFQUEUE_SIGNATURE_MARK);
+        let conns = flow_count::<TuplesKey, ConnState>(&backend, "CONN_STATE_MAP");
+        assert_eq!(conns, 0);
+        backend.set_datapath_flags(0).unwrap();
+        let (s, d) = (SocketAddr::new(src, 43002), SocketAddr::new(dst, 443));
+        let [mut frag, _] = fragment_frames(s, d, &padded_query(), 0, 201, 256);
+        frag[6] = 2;
+        let frags = || hash_count::<FragmentKey, FragmentVerdict>(&backend, "FRAG_VERDICT");
+        let first = run(&backend, "lan_ingress_l2", &frag, SkbInput::default());
+        assert_eq!((first.verdict, frags()), (TC_ACT_REDIRECT, 1));
+        frag[16..18].copy_from_slice(&27u16.to_be_bytes());
+        let res = run(&backend, "lan_ingress_l2", &frag, SkbInput::default());
+        assert_eq!((res.verdict, res.mark), (TC_ACT_OK, CLASSIFIED_MARK));
+        assert_eq!(frags(), 1);
     });
 }
 
